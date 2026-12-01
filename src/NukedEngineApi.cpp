@@ -580,8 +580,10 @@ struct ChipSlot {
                     melody += opll_dac_level(buf[0], raw_dac);
                     rhythm += opll_dac_level(buf[1], raw_dac);
                 }
-                l[i] = std::clamp((melody * ml + rhythm * rl) * OPLL_SCALE, -1.f, 1.f);
-                r[i] = std::clamp((melody * mr + rhythm * rr) * OPLL_SCALE, -1.f, 1.f);
+                // リズムは引いて混ぜる。データシートは MO と RO を逆位相で混ぜるよう求めており、
+                // YM2413B の実チップでは 2 つの端子が Nuked-OPLL と同じ極性で出ていた。
+                l[i] = std::clamp((melody * ml - rhythm * rl) * OPLL_SCALE, -1.f, 1.f);
+                r[i] = std::clamp((melody * mr - rhythm * rr) * OPLL_SCALE, -1.f, 1.f);
             }
             break;
         }

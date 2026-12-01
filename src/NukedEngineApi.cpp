@@ -53,6 +53,10 @@ extern "C" {
 #define NUKED_CLOCKS_PER_SAMPLE_OPLL  72
 #define NUKED_CLOCKS_PER_SAMPLE_OPL2  72
 #define NUKED_CLOCKS_PER_SAMPLE_OPL3  288
+// OPL2_Reset / OPL3_Reset のサンプルレートは、コアの内蔵リサンプラーの比にしか使われない。
+// 内蔵リサンプラーは比を 1/1024 の刻みで切り捨てて音程がずれるので使わず、OPL2_Generate /
+// OPL3_Generate4Ch を直接呼んで LinearResampler に通す。Reset にはコアの内部レートをそのまま渡す。
+#define NUKED_OPL_CORE_RATE           49716
 // YMPSG_Generate は 16 クロック進めて 1 サンプルを返す
 #define NUKED_CLOCKS_PER_SAMPLE_DCSG  16
 // Nuked-PSG の YMPSG_WriteBuffered が書き込み同士の間に空けるクロック数 (YMPSG_WRITEBUF_DELAY) と同じ
@@ -237,16 +241,6 @@ static uint32_t nativeRate(NukedTag t, uint32_t clk) {
         case NukedTag::DCSG:    return clk / NUKED_CLOCKS_PER_SAMPLE_DCSG;
     }
     return 0;
-}
-
-// Nuked-OPL2/OPL3 は内部レートを 49716 Hz (標準クロックでの clock / 72, clock / 288) に固定し、
-// Reset に渡したサンプルレートとの比で内蔵リサンプラーを回す。clock を反映するため、内部レートが
-// clock / div だったときと同じ比になるサンプルレートを渡す。
-static uint32_t oplResetRate(uint32_t sr, uint32_t clock, uint32_t div) {
-    const uint64_t r = (static_cast<uint64_t>(sr) * 49716u * div + clock / 2) / clock;
-    // 上限: コアが samplerate << 10 を uint32_t で計算する。
-    // 下限: コアの rateratio が 0 になると生成ループが終わらない。
-    return static_cast<uint32_t>(std::clamp<uint64_t>(r, 49, UINT32_MAX >> 10));
 }
 
 static const char* chipName(NukedTag t) {
@@ -495,7 +489,7 @@ struct ChipSlot {
             const float cdl = part_gain_l[kOpl3PartCD].load(std::memory_order_relaxed);
             const float cdr = part_gain_r[kOpl3PartCD].load(std::memory_order_relaxed);
             for (uint32_t i = 0; i < n; ++i) {
-                int16_t buf[4]; OPL3_Generate4ChResampled(&state.opl3, buf);
+                int16_t buf[4]; OPL3_Generate4Ch(&state.opl3, buf);
                 l[i] = (buf[0] * abl + buf[2] * cdl) * S16;
                 r[i] = (buf[1] * abr + buf[3] * cdr) * S16;
             }
@@ -503,7 +497,7 @@ struct ChipSlot {
         }
         case NukedTag::OPL2:
             for (uint32_t i = 0; i < n; ++i) {
-                int16_t s; OPL2_GenerateResampled(&state.opl2, &s);
+                int16_t s; OPL2_Generate(&state.opl2, &s);
                 l[i] = r[i] = s * S16;
             }
             break;
@@ -622,9 +616,7 @@ static std::unique_ptr<ChipSlot> makeSlot(NukedTag tag, uint32_t clock, uint32_t
     s->tag         = tag;
     s->clock_hz    = clock;
     s->native_rate_hz = nativeRate(tag, s->clock_hz);
-    // OPL2/OPL3 はコアの内蔵リサンプラーが出力レートで返すので、ここでは変換しない
-    const bool core_resamples = tag == NukedTag::OPL2 || tag == NukedTag::OPL3;
-    s->resampler.setup(core_resamples ? sr : s->native_rate_hz, sr);
+    s->resampler.setup(s->native_rate_hz, sr);
     if (tag == NukedTag::DCSG)
         s->area_resampler.setup(static_cast<double>(s->clock_hz) / NUKED_CLOCKS_PER_SAMPLE_DCSG / sr);
     const PartList parts = partsOf(tag);
@@ -635,9 +627,9 @@ static std::unique_ptr<ChipSlot> makeSlot(NukedTag tag, uint32_t clock, uint32_t
 
     switch (tag) {
     case NukedTag::OPL3:
-        OPL3_Reset(&s->state.opl3, oplResetRate(sr, s->clock_hz, NUKED_CLOCKS_PER_SAMPLE_OPL3)); break;
+        OPL3_Reset(&s->state.opl3, NUKED_OPL_CORE_RATE); break;
     case NukedTag::OPL2:
-        OPL2_Reset(&s->state.opl2, oplResetRate(sr, s->clock_hz, NUKED_CLOCKS_PER_SAMPLE_OPL2)); break;
+        OPL2_Reset(&s->state.opl2, NUKED_OPL_CORE_RATE); break;
     case NukedTag::OPN2_YM2612:
         OPN2_SetChipType(ym3438_mode_ym2612);
         OPN2_Reset(&s->state.opn2); break;

@@ -246,7 +246,7 @@ FmEngine_Destroy(eng);
 | 機能 | YMEngine | NukedEngine |
 |---|---|---|
 | FM コア | ymfm (cycle-approximate) | Nuked (cycle-accurate) |
-| リサンプリング | LinearResampler (線形補間) | 同等の LinearResampler を内蔵。OPL2/OPL3 はコア内蔵の補間、DCSG は区間平均 |
+| リサンプリング | LinearResampler (線形補間) | 同等の LinearResampler を内蔵。DCSG は区間平均 |
 | マルチチップ | 複数 AddChip → Generate で合算 | **同一** |
 | スレッド安全性 | SPSC ライトキュー | **同一** |
 | オーディオ出力 | DLL 自体は出力しない（アプリが担当） | **同一** |

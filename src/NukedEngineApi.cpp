@@ -60,7 +60,11 @@ extern "C" {
 #define NUKED_CLOCKS_AFTER_INIT_DCSG  32
 
 // =========================================================
-//  LinearResampler (FmChip.h の実装と同等)
+//  LinearResampler (YMEngine の FmChip.h の実装と同等)
+//  チップは呼び出しをまたいで連続した 1 本の列を出すので、ソースは必要な分だけ生成し、
+//  まだ使い終わっていないサンプル (補間の左端と、アップサンプル時は右端も) を m_carry に
+//  持ち越す。生成したサンプルを捨てると、捨てた分だけチップの時間が先に進み、
+//  FmEngine_Generate の区切りが細かいほど音程が高くなる。
 // =========================================================
 class LinearResampler {
 public:
@@ -68,33 +72,50 @@ public:
         m_src = src_rate; m_dst = dst_rate;
         m_phase_inc = (static_cast<uint64_t>(src_rate) << 32) / dst_rate;
         m_phase = 0;
+        m_carry_l[0] = m_carry_r[0] = 0.0f;
+        m_carry_n = 1;
         m_work_l.clear(); m_work_r.clear();
     }
     bool passthrough() const { return m_src == m_dst; }
 
     template<typename Fn>
     void process(Fn&& gen, float* out_l, float* out_r, uint32_t dst_n) {
+        if (dst_n == 0) return;
         if (passthrough()) { gen(out_l, out_r, dst_n); return; }
-        const uint32_t phase_offset = static_cast<uint32_t>(m_phase >> 32);
-        const uint32_t src_needed = phase_offset +
-            static_cast<uint32_t>((static_cast<uint64_t>(dst_n) * m_src) / m_dst) + 2;
-        m_work_l.resize(src_needed); m_work_r.resize(src_needed);
-        gen(m_work_l.data(), m_work_r.data(), src_needed);
+        // 位置 (32.32 固定小数) は m_carry の先頭を 0 番とした添字。補間には floor と floor+1 が要る。
+        const uint64_t last_pos = m_phase + static_cast<uint64_t>(dst_n - 1) * m_phase_inc;
+        const uint64_t end_pos  = m_phase + static_cast<uint64_t>(dst_n) * m_phase_inc;
+        // end_pos の整数部は次回の先頭になるので、補間に使わなくても生成する
+        const uint32_t last_idx = (std::max)(static_cast<uint32_t>(last_pos >> 32) + 1,
+                                             static_cast<uint32_t>(end_pos >> 32));
+        const uint32_t total = last_idx + 1;
+        const uint32_t have  = (std::max)(total, m_carry_n);
+        m_work_l.resize(have); m_work_r.resize(have);
+        std::copy(m_carry_l, m_carry_l + m_carry_n, m_work_l.begin());
+        std::copy(m_carry_r, m_carry_r + m_carry_n, m_work_r.begin());
+        if (total > m_carry_n)
+            gen(m_work_l.data() + m_carry_n, m_work_r.data() + m_carry_n, total - m_carry_n);
+        uint64_t p = m_phase;
         for (uint32_t di = 0; di < dst_n; ++di) {
-            const uint32_t i0 = static_cast<uint32_t>(m_phase >> 32);
-            const float frac  = static_cast<float>(m_phase & 0xFFFFFFFFull) * (1.0f/4294967296.0f);
-            const uint32_t i1 = (i0 + 1 < src_needed) ? i0 + 1 : src_needed - 1;
-            const uint32_t ii0 = (i0 < src_needed) ? i0 : src_needed - 1;
-            out_l[di] = m_work_l[ii0] + (m_work_l[i1] - m_work_l[ii0]) * frac;
-            out_r[di] = m_work_r[ii0] + (m_work_r[i1] - m_work_r[ii0]) * frac;
-            m_phase += m_phase_inc;
+            const uint32_t i  = static_cast<uint32_t>(p >> 32);
+            const float frac  = static_cast<float>(p & 0xFFFFFFFFull) * (1.0f/4294967296.0f);
+            out_l[di] = m_work_l[i] + (m_work_l[i + 1] - m_work_l[i]) * frac;
+            out_r[di] = m_work_r[i] + (m_work_r[i + 1] - m_work_r[i]) * frac;
+            p += m_phase_inc;
         }
-        const uint32_t consumed = static_cast<uint32_t>(m_phase >> 32);
-        m_phase -= static_cast<uint64_t>(consumed) << 32;
+        // [consumed, have) を持ち越す。last_idx <= consumed + 1 なので最大 2 個
+        const uint32_t consumed = static_cast<uint32_t>(end_pos >> 32);
+        m_carry_n = have - consumed;
+        std::copy(m_work_l.begin() + consumed, m_work_l.begin() + have, m_carry_l);
+        std::copy(m_work_r.begin() + consumed, m_work_r.begin() + have, m_carry_r);
+        m_phase = end_pos - (static_cast<uint64_t>(consumed) << 32);
     }
 private:
     uint32_t m_src = 0, m_dst = 0;
     uint64_t m_phase_inc = 0, m_phase = 0;
+    // 初期状態はソースの -1 番目に 0 があるものとして始める
+    float m_carry_l[2]{}, m_carry_r[2]{};
+    uint32_t m_carry_n = 1;
     std::vector<float> m_work_l, m_work_r;
 };
 

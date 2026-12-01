@@ -130,6 +130,24 @@ private:
 };
 
 // =========================================================
+//  OPLL の DAC の値
+//  Nuked-OPLL の OPLL_Channel が出す値を、符号と絶対値の DAC として読み、±m を返す。
+//  YM2413 の形（YMF281・YM2420・YM2423 も同じ）は、鳴っている周期が ±(m+1)、黙らせる周期が
+//  符号だけの ±1。DS1001 は黙らせる周期が 0 で、ほかは同じ。B 版は演算子の値をそのまま出し
+//  （m または -(m+1)）、黙らせる周期が 0。
+//  実チップと照らしたのは YM2413 だけで、ほかの型番は同じ読み方を当てた推測。
+// =========================================================
+static bool opll_dac_is_raw(uint32_t chip_type) {
+    return chip_type == opll_type_ym2413b || chip_type == opll_type_ymf281b;
+}
+
+static int32_t opll_dac_level(int32_t v, bool raw) {
+    if (v < 0) return v + 1;
+    if (v > 0 && !raw) return v - 1;
+    return v;
+}
+
+// =========================================================
 //  ChipSlot – 1チップ分の状態
 // =========================================================
 
@@ -521,12 +539,11 @@ struct ChipSlot {
         case NukedTag::OPLL2:
         case NukedTag::OPLL_YM2423:
         case NukedTag::OPLL_VRC7: {
-            // Nuked-OPLLは18クロックサイクルの特定cyclesでのみ各チャンネルの
-            // キャリア出力(DAC値)がbuffer[0](output_m)に現れる。実測マッピング:
-            //   CH1=8, CH2=9, CH3=10, CH4=14, CH5=15, CH6=16, CH7=2, CH8=3, CH9=4
-            // リズムモード(reg0x0E bit5)有効時、BD/SD/TOM/HH/Cymの出力は
-            // buffer[1](output_r)に現れる。リズムOFF時のoutput_rはsign値(±1)の
-            // みで実質無音のため、常時合算してもメロディ専用時に影響しない。
+            // OPLL_Clock は MO・RO 端子の DAC の値を 1 周期ずつ返す。18 周期すべてを足す。
+            // DAC の値は符号と絶対値の形として読む（opll_dac_level）。黙らせる周期は 0 になるので、
+            // 鳴っている演算子の周期だけが残り、周期の番号を表に持たなくてよい。
+            // 値をそのまま足すと、黙らせる周期の ±1 と鳴っている周期の +1 が、符号に沿った
+            // 振幅 1 の矩形波になって乗り、小さい音が大きく出てひずむ。
             // Nuked-OPLLの内部位相生成は4倍速で進むため、1サンプルあたり
             // 実際には18クロックだけ消費する(NUKED_CLOCKS_PER_SAMPLE_OPLL=72は
             // nativeRate計算上の値であり、ここでは使わない)。
@@ -538,20 +555,14 @@ struct ChipSlot {
             const float mr = part_gain_r[kOpllPartMelody].load(std::memory_order_relaxed);
             const float rl = part_gain_l[kOpllPartRhythm].load(std::memory_order_relaxed);
             const float rr = part_gain_r[kOpllPartRhythm].load(std::memory_order_relaxed);
+            const bool raw_dac = opll_dac_is_raw(state.opll.chip_type);
             for (uint32_t i = 0; i < n; ++i) {
                 int32_t melody = 0, rhythm = 0;
                 for (int c = 0; c < OPLL_CLOCKS_PER_SAMPLE_ACTUAL; ++c) {
                     int32_t buf[2]{};
                     OPLL_Clock(&state.opll, buf);
-                    int cy = state.opll.cycles;
-                    bool is_carrier_cycle =
-                        cy == 8 || cy == 9 || cy == 10 ||
-                        cy == 14 || cy == 15 || cy == 16 ||
-                        cy == 2 || cy == 3 || cy == 4;
-                    if (is_carrier_cycle) {
-                        melody += buf[0] - 1; // メロディch: オフセット1を除去して合算
-                    }
-                    rhythm += buf[1] - 1; // リズムch: 常時合算(OFF時はsign値のみで実質無音)
+                    melody += opll_dac_level(buf[0], raw_dac);
+                    rhythm += opll_dac_level(buf[1], raw_dac);
                 }
                 l[i] = std::clamp((melody * ml + rhythm * rl) * OPLL_SCALE, -1.f, 1.f);
                 r[i] = std::clamp((melody * mr + rhythm * rr) * OPLL_SCALE, -1.f, 1.f);
